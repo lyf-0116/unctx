@@ -70,17 +70,13 @@ const _WeakRef: typeof WeakRef =
 export function createContext<T = any>(
   opts: ContextOptions = {},
 ): UseContext<T> {
-  let currentInstance: T | undefined;
-  let isSingleton = false;
-
-  const checkConflict = (instance: T | undefined) => {
-    if (currentInstance && currentInstance !== instance) {
-      throw new Error("Context conflict");
-    }
-  };
+  // Binding used by the singleton pattern (`set`/`unset`) when no request
+  // scope is active. Scoped runs (`call`/`callAsync`) never write here, so
+  // concurrent requests can never overwrite each other's slot.
+  let singletonInstance: T | undefined;
 
   // Async context support
-  let als: AsyncLocalStorage<any>;
+  let als: AsyncLocalStorage<any> | undefined;
   if (opts.asyncContext) {
     const _AsyncLocalStorage: typeof AsyncLocalStorage<any> | undefined =
       opts.AsyncLocalStorage || _getAsyncLocalStorage();
@@ -91,29 +87,87 @@ export function createContext<T = any>(
     }
   }
 
-  // Wrap object instances in a WeakRef before storing them in AsyncLocalStorage.
-  // A long-lived async resource (e.g. a timer) created inside `als.run()` pins the
-  // ALS store for its whole lifetime; storing the instance directly would keep the
-  // entire instance alive and leak memory. A WeakRef lets the instance be GC'd while
-  // the (tiny) wrapper is retained. Primitives can't be WeakRef targets, so they are
-  // stored as-is. https://github.com/unjs/unctx/issues/100
-  const _wrapInstance = (instance: T) =>
-    als && instance !== null && typeof instance === "object"
-      ? { __unctx_weak: new _WeakRef(instance as object) }
-      : instance;
-  const _unwrapInstance = (store: any) =>
-    store && store.__unctx_weak ? store.__unctx_weak.deref() : store;
+  /**
+   * One layer of the scope chain. A `call`/`callAsync` run (or a `set`
+   * performed inside one) binds its value to the current layer. Lookups walk
+   * `parent` upwards, so a nested scope can read bindings placed by an outer
+   * scope instead of replacing the whole store. When the run exits the layer
+   * is dropped and every binding it added becomes unreachable (request
+   * objects can be collected).
+   */
+  interface ContextLayer {
+    bound: T | { __unctx_weak: WeakRef<object> } | undefined;
+    parent: ContextLayer | null;
+  }
 
-  const _getCurrentInstance = () => {
-    // TODO: Investigate better solution to make sure currentInstance is in sync with AsyncLocalStorage
-    // https://github.com/unjs/unctx/issues/100
-    if (als /* && currentInstance === undefined */) {
-      const store = als.getStore();
-      if (store !== undefined) {
-        return _unwrapInstance(store);
+  // Active layer pointer for runtimes without AsyncLocalStorage. The build
+  // transform restores this pointer after every awaited point through
+  // `executeAsync` and the async handlers below.
+  let activeLayer: ContextLayer | null = null;
+
+  // Wrap object bindings in a WeakRef before storing them in a layer that may
+  // be pinned by a long-lived async resource (e.g. a timer created inside the
+  // run). The layer chain stays tiny; the instance itself can still be GC'd.
+  // Primitives can't be WeakRef targets, so they are stored as-is.
+  // https://github.com/unjs/unctx/issues/100
+  const _wrapBinding = (instance: T | undefined): ContextLayer["bound"] =>
+    als &&
+    instance !== null &&
+    instance !== undefined &&
+    typeof instance === "object"
+      ? { __unctx_weak: new _WeakRef(instance as object) }
+      : (instance as T | undefined);
+  const _unwrapBinding = (bound: ContextLayer["bound"]): T | undefined =>
+    bound && typeof bound === "object" && "__unctx_weak" in bound
+      ? (bound.__unctx_weak.deref() as T | undefined)
+      : (bound as T | undefined);
+
+  const _alsLayer = (): ContextLayer | undefined =>
+    als ? (als.getStore() as ContextLayer | undefined) : undefined;
+
+  const _topLayer = (): ContextLayer | null => _alsLayer() ?? activeLayer;
+
+  const _findInChain = (
+    layer: ContextLayer | null | undefined,
+  ): T | undefined => {
+    for (
+      let current: ContextLayer | null | undefined = layer;
+      current;
+      current = current.parent
+    ) {
+      const value = _unwrapBinding(current.bound);
+      if (value !== undefined) {
+        return value;
       }
     }
-    return currentInstance;
+    return undefined;
+  };
+
+  // Single source of truth: the ALS layer chain when native async context is
+  // available, the explicit stack pointer for the transform-only fallback, and
+  // finally the singleton slot for the `set`/`unset` pattern.
+  const _getCurrentInstance = (): T | undefined => {
+    const alsLayer = _alsLayer();
+    if (alsLayer !== undefined) {
+      const fromAls = _findInChain(alsLayer);
+      if (fromAls !== undefined) {
+        return fromAls;
+      }
+    }
+    if (activeLayer) {
+      const fromStack = _findInChain(activeLayer);
+      if (fromStack !== undefined) {
+        return fromStack;
+      }
+    }
+    return singletonInstance;
+  };
+
+  const checkConflict = (instance: T | undefined) => {
+    const current = _getCurrentInstance();
+    if (current && current !== instance) {
+      throw new Error("Context conflict");
+    }
   };
 
   return {
@@ -128,43 +182,108 @@ export function createContext<T = any>(
       return _getCurrentInstance() ?? null;
     },
     set: (instance: T | undefined, replace?: boolean) => {
+      const layer = _topLayer();
+      if (layer) {
+        // Land on the current request/scope layer. The write is visible to
+        // `use()` immediately and to nested lookups; it is discarded together
+        // with the layer when the owning run exits.
+        layer.bound = _wrapBinding(instance);
+        return;
+      }
       if (!replace) {
         checkConflict(instance);
       }
-      currentInstance = instance;
-      isSingleton = true;
+      singletonInstance = instance;
     },
     unset: () => {
-      currentInstance = undefined;
-      isSingleton = false;
+      const layer = _topLayer();
+      if (layer) {
+        // Remove this layer's binding so lookup falls back to the parent.
+        layer.bound = undefined;
+        return;
+      }
+      singletonInstance = undefined;
     },
     call: (instance: T, callback) => {
-      checkConflict(instance);
-      currentInstance = instance;
+      // The conflict guard belongs to the shared-slot (transform-less) mode,
+      // where two synchronous `call` runs would clobber one slot. With
+      // AsyncLocalStorage each run gets its own layer and nested runs form a
+      // chain, so nesting is safe and the layered lookup is the intended model.
+      if (!als) {
+        checkConflict(instance);
+      }
+      const parent = _topLayer();
+      const layer: ContextLayer = { bound: _wrapBinding(instance), parent };
+      const previousLayer = activeLayer;
       try {
-        return als ? als.run(_wrapInstance(instance), callback) : callback();
+        if (als) {
+          return als.run(layer, callback);
+        }
+        activeLayer = layer;
+        return callback();
       } finally {
-        if (!isSingleton) {
-          currentInstance = undefined;
+        if (!als) {
+          // Pop this layer and restore the outer scope. Bindings added at
+          // this layer (including via `set`) are no longer reachable.
+          activeLayer = previousLayer;
         }
       }
     },
-    async callAsync(instance: T, callback) {
-      currentInstance = instance;
-      const onRestore: OnAsyncRestore = () => {
-        currentInstance = instance;
+    async callAsync<R>(
+      instance: T,
+      callback: () => R | Promise<R>,
+    ): Promise<R> {
+      const parentLayer = _topLayer();
+      const layer: ContextLayer = {
+        bound: _wrapBinding(instance),
+        parent: parentLayer,
       };
-      const onLeave: OnAsyncLeave = () =>
-        currentInstance === instance ? onRestore : undefined;
+
+      // The transform injects `[__temp, __restore] = executeAsync(...)` at
+      // every await and calls `__restore()` after resuming. These closures
+      // re-pin this call's layer for the post-await continuation. They are
+      // frame-specific, so the shared `__temp`/`__restore` variables reused
+      // across awaits can never restore the wrong (last) layer.
+      const onRestore: OnAsyncRestore = () => {
+        if (!als) {
+          activeLayer = layer;
+        }
+      };
+      const onLeave: OnAsyncLeave = () => {
+        if (als) {
+          return undefined;
+        }
+        return activeLayer === layer ? onRestore : undefined;
+      };
       asyncHandlers.add(onLeave);
       try {
-        const r = als ? als.run(_wrapInstance(instance), callback) : callback();
-        if (!isSingleton) {
-          currentInstance = undefined;
+        let result: R | Promise<R>;
+        if (als) {
+          result = als.run(layer, callback);
+        } else {
+          const previousLayer = activeLayer;
+          activeLayer = layer;
+          try {
+            result = callback();
+          } finally {
+            // The async callback has run synchronously up to its first await
+            // (or completed). Restore the outer pointer now: an
+            // un-transformed continuation therefore sees no context after the
+            // first await (the documented transform-less behavior), while a
+            // nested `callAsync` keeps the outer layer alive.
+            activeLayer = previousLayer;
+          }
         }
-        return await r;
+        return await result;
       } finally {
         asyncHandlers.delete(onLeave);
+        if (!als) {
+          // Recycling point: hand the pointer back to the layer that was
+          // active before this request started. A top-level call restores
+          // `null`, so `tryUse()` returns `null` instead of a stale half
+          // store after the render finishes.
+          activeLayer = parentLayer;
+        }
       }
     },
   };

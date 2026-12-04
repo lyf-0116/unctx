@@ -132,3 +132,101 @@ describe("callAsync", () => {
     });
   });
 });
+
+describe("layered restoration through the transform", () => {
+  it("restores the request layer after every await despite shared __temp/__restore", async () => {
+    const context = createContext<{ user?: string }>();
+
+    const result = await context.callAsync(
+      { user: "initial" },
+      withAsyncContext(async () => {
+        expect(context.use()).toEqual({ user: "initial" });
+        await sleep(1);
+        context.set({ user: "alice" });
+        expect(context.use()).toEqual({ user: "alice" });
+        await sleep(1);
+        expect(context.use()).toEqual({ user: "alice" });
+        await sleep(1);
+        return context.use();
+      }),
+    );
+
+    expect(result).toEqual({ user: "alice" });
+    expect(context.tryUse()).toBe(null);
+  });
+
+  it("isolates concurrent transformed renders that set their own values", async () => {
+    const context = createContext<{ user: string; locale: string }>();
+
+    const render = (user: string, locale: string, delay: number) =>
+      context.callAsync(
+        { user: "base", locale: "en" },
+        withAsyncContext(async () => {
+          await sleep(delay);
+          context.set({ user, locale });
+          await sleep(delay);
+          expect(context.use()).toEqual({ user, locale });
+          await sleep(1);
+          return context.use();
+        }),
+      );
+
+    const [pageA, pageB] = await Promise.all([
+      render("alice", "zh-CN", 6),
+      render("bob", "fr-FR", 1),
+    ]);
+
+    expect(pageA).toEqual({ user: "alice", locale: "zh-CN" });
+    expect(pageB).toEqual({ user: "bob", locale: "fr-FR" });
+    expect(context.tryUse()).toBe(null);
+  });
+
+  it("keeps the outer transformed scope around a nested callAsync", async () => {
+    const context = createContext<string>();
+
+    await context.callAsync(
+      "outer",
+      withAsyncContext(async () => {
+        await sleep(1);
+        expect(context.use()).toBe("outer");
+        await context.callAsync("inner", async () => {
+          await sleep(1);
+          expect(context.use()).toBe("inner");
+        });
+        expect(context.use()).toBe("outer");
+      }),
+    );
+
+    expect(context.tryUse()).toBe(null);
+  });
+
+  it("does not leak a completed transformed layer into the next top-level call", async () => {
+    const context = createContext<string>();
+    // Rename so this second call site is not picked up by the transform.
+    const _callAsync = context.callAsync;
+
+    await context.callAsync(
+      "A",
+      withAsyncContext(async () => {
+        await sleep(1);
+        return context.use();
+      }),
+    );
+    expect(context.tryUse()).toBe(null);
+
+    const next = await _callAsync("B", async () => {
+      await sleep(1);
+      return context.tryUse();
+    });
+    // This second call is not transformed at its call site (the callback has
+    // no withAsyncContext wrapper), so after its first await the pointer is
+    // recycled to the outer (null) layer.
+    expect(next).toBe(null);
+    expect(context.tryUse()).toBe(null);
+
+    await context.call("C", () => {
+      expect(context.use()).toBe("C");
+    });
+    expect(context.tryUse()).toBe(null);
+  });
+});

@@ -219,6 +219,29 @@ Options are shared with `unctxPlugin`:
 | `helperName`        | `"executeAsync"`       | Name of the async helper exported by `helperModule`.                                                                                                                 |
 | `objectDefinitions` | `{}`                   | Object properties to transform, keyed by the defining function. For example `{ defineMeta: ["middleware"] }` transforms the `middleware` key passed to `defineMeta`. |
 
+### Request-scoped layers
+
+For SSR (for example Nuxt rendering), every request should get its own scope instead of sharing a module-level slot:
+
+```js
+const requestCtx = createContext({ asyncContext: true });
+
+async function renderRequest(request) {
+  return requestCtx.callAsync(request, async () => {
+    // Writes land on the current request layer and are visible to `use()`
+    // immediately (also after awaits and through nested scopes).
+    requestCtx.set({ user: request.user, locale: request.locale });
+    return renderPage();
+  });
+  // The request layer is discarded on exit: concurrent requests never see
+  // each other's values and `requestCtx.tryUse()` returns `null` afterwards.
+}
+
+await Promise.all([renderRequest(requestA), renderRequest(requestB)]);
+```
+
+Each `call`/`callAsync` run creates a layer chained to the layer active at its entry. `set`/`unset` update the current layer, and `use`/`tryUse` walk the chain upwards, so nested runs can read outer bindings while their own writes stay local. When a run exits, its layer (and the bindings added on it) is released; the transform-based fallback restores the same layer pointer after every awaited point via `executeAsync`.
+
 ## Singleton Pattern
 
 If you are sure it is safe to use a shared instance (not depending to request), you can also use `ctx.set` and `ctx.unset` for a [singleton pattern](https://en.wikipedia.org/wiki/Singleton_pattern).
